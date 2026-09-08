@@ -11,7 +11,7 @@ where py >nul 2>&1
 if %errorlevel%==0 (
     set PY_CMD=py -3.10
     py -3.10 --version >nul 2>&1
-    if not %errorlevel%==0 (
+    if not !errorlevel!==0 (
         set PY_CMD=py
     )
 ) else (
@@ -60,33 +60,6 @@ if not %errorlevel%==0 (
     echo [ERROR] Failed to install dependencies. Check the output above.
     pause
     exit /b 1
-)
-
-echo.
-echo [Setup] Checking for FFmpeg on PATH ...
-where ffmpeg >nul 2>&1
-if %errorlevel%==0 (
-    echo [Setup] FFmpeg found.
-) else (
-    echo [Setup] FFmpeg not found. Attempting automatic install via winget ...
-    where winget >nul 2>&1
-    if %errorlevel%==0 (
-        winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
-        echo.
-        echo [Setup] Re-checking for FFmpeg ...
-        where ffmpeg >nul 2>&1
-        if %errorlevel%==0 (
-            echo [Setup] FFmpeg installed successfully.
-        ) else (
-            echo [WARNING] FFmpeg still not detected on PATH.
-            echo You may need to restart your terminal, or add FFmpeg to PATH manually.
-            echo See the "FFmpeg Requirement" section in README.md.
-        )
-    ) else (
-        echo [WARNING] winget is not available on this system, so FFmpeg could not be installed automatically.
-        echo Please install FFmpeg manually and add it to PATH.
-        echo See the "FFmpeg Requirement" section in README.md.
-    )
 )
 
 echo.

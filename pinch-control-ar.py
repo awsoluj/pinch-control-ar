@@ -1,14 +1,49 @@
 import math
 import time
 import os
+import platform
 import threading
 import cv2
 import numpy as np
+
+if platform.system() == 'Windows':
+    import ctypes
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
 from panda3d.core import Texture as PandaTexture, Point3
-from ursina import Ursina, Entity, camera, Texture, color, window, Button, Text
+from ursina import Ursina, Entity, camera, Texture, color, window, Button, Text, destroy
 from ursina.prefabs.input_field import InputField
 
 from hand_tracker import HandTracker
+
+try:
+    import mss
+    MSS_AVAILABLE = True
+except ImportError:
+    MSS_AVAILABLE = False
+
+try:
+    import win32gui
+    import win32ui
+    PYWIN32_AVAILABLE = True
+except ImportError:
+    PYWIN32_AVAILABLE = False
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog
+    TKINTER_AVAILABLE = True
+except ImportError:
+    TKINTER_AVAILABLE = False
+
+BROWSER_WINDOW_CLASSES = ('Chrome_WidgetWin_1',)
+
 
 SCREEN_START_DEPTH = 12.0
 SCREEN_SPACING = 3.0
@@ -16,18 +51,25 @@ SCALE_LIMITS = (0.3, 4.0)
 DRAG_LERP = 0.35
 DEFAULT_SCREEN_WIDTH = 2.2
 
-VIDEO_SOURCES = []
+UI_PANEL_LEFT = -0.38
+UI_PANEL_RIGHT = 0.30
+UI_ROW_HEIGHT = 0.05
+UI_ROW_GAP = 0.02
+UI_LABEL1_Y = 0.475
+UI_INPUT_ROW_Y = 0.415
+UI_LABEL2_Y = 0.35
+UI_SHARE_ROW_Y = 0.29
+UI_URL_DISPLAY_MAX_CHARS = 36
+UI_ADD_BUTTON_WIDTH = 0.13
+UI_BROWSE_BUTTON_WIDTH = 0.10
+UI_SHARE_BUTTON_WIDTH = (UI_PANEL_RIGHT - UI_PANEL_LEFT - UI_ROW_GAP) / 2
 
-def _resolve_youtube_stream_url(youtube_url):
-    import yt_dlp
-    ydl_opts = {
-        'format': 'best[ext=mp4]/best',
-        'quiet': True,
-        'noplaylist': True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(youtube_url, download=False)
-        return info['url']
+UI_LABEL_COLOR = color.rgba(0.72, 0.78, 0.9, 1.0)
+UI_ADD_COLOR = color.azure
+UI_SCREEN_SHARE_COLOR = color.turquoise
+UI_BROWSER_SHARE_COLOR = color.violet
+
+VIDEO_SOURCES = []
 
 class VideoTexturePlayer:
 
@@ -38,24 +80,15 @@ class VideoTexturePlayer:
         self._last_read_time = 0.0
         self.opened = False
         self.aspect_ratio = 16 / 9
+        self.title = os.path.basename(source)
 
-        stream_url = source
-        if source.startswith('http://') or source.startswith('https://'):
-            print(f"[ar_interface] Resolving YouTube stream URL for: {source}")
-            try:
-                stream_url = _resolve_youtube_stream_url(source)
-            except Exception as e:
-                print(f"[ar_interface] Failed to resolve YouTube URL ({e}) -- "
-                      f"screen will use a flat color instead.")
-                return
-        else:
-            if not os.path.isfile(source):
-                print(f"[ar_interface] Video file not found: {source} -- screen will use a flat color instead.")
-                return
+        if not os.path.isfile(source):
+            print(f"[pinch-control-ar] Video file not found: {source} -- screen will use a flat color instead.")
+            return
 
-        cap = cv2.VideoCapture(stream_url)
+        cap = cv2.VideoCapture(source)
         if not cap.isOpened():
-            print(f"[ar_interface] Could not open video source: {source} -- screen will use a flat color instead.")
+            print(f"[pinch-control-ar] Could not open video source: {source} -- screen will use a flat color instead.")
             return
 
         self.cap = cap
@@ -67,7 +100,7 @@ class VideoTexturePlayer:
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         if height:
             self.aspect_ratio = width / height
-        print(f"[ar_interface] Video opened: {source} ({width}x{height} @ {fps:.1f}fps)")
+        print(f"[pinch-control-ar] Video opened: {source} ({width}x{height} @ {fps:.1f}fps)")
 
     def get_next_frame(self):
         if not self.opened:
@@ -85,14 +118,153 @@ class VideoTexturePlayer:
             return frame
         return None
 
+    def stop(self):
+        if self.cap is not None:
+            self.cap.release()
+        self.opened = False
+
+def _display_label(source, max_len=48):
+    if source.lower().startswith(('http://', 'https://')):
+        label = source
+    else:
+        normalized = source.replace('\\', '/').rstrip('/')
+        label = os.path.basename(normalized) or source
+    if len(label) > max_len:
+        label = label[:max_len - 1] + '…'
+    return label
+
+def _find_browser_windows():
+    if not PYWIN32_AVAILABLE:
+        return []
+    results = []
+
+    def _enum_handler(hwnd, _):
+        if not win32gui.IsWindowVisible(hwnd):
+            return
+        if win32gui.GetClassName(hwnd) not in BROWSER_WINDOW_CLASSES:
+            return
+        title = win32gui.GetWindowText(hwnd)
+        if not title:
+            return
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        if (right - left) > 50 and (bottom - top) > 50:
+            results.append((hwnd, title))
+
+    win32gui.EnumWindows(_enum_handler, None)
+    return results
+
+class LiveCapturePlayer:
+
+    MODE_SCREEN = 'screen'
+    MODE_WINDOW = 'window'
+
+    def __init__(self, mode, hwnd=None, monitor_index=1, title=''):
+        self.mode = mode
+        self.hwnd = hwnd
+        self.title = title
+        self.opened = False
+        self.aspect_ratio = 16 / 9
+        self.frame_interval = 1.0 / 30.0
+        self._last_read_time = 0.0
+        self._sct = None
+        self._monitor = None
+
+        if mode == self.MODE_SCREEN:
+            if not MSS_AVAILABLE:
+                print("[pinch-control-ar] 'mss' not installed -- screen capture disabled (pip install mss).")
+                return
+            self._sct = mss.mss()
+            self._monitor = self._sct.monitors[monitor_index]
+            self.aspect_ratio = self._monitor['width'] / self._monitor['height']
+            self.title = f"Screen {monitor_index}"
+            self.opened = True
+            print(f"[pinch-control-ar] Screen capture started ({self._monitor['width']}x{self._monitor['height']}).")
+        elif mode == self.MODE_WINDOW:
+            if not PYWIN32_AVAILABLE:
+                print("[pinch-control-ar] 'pywin32' not installed -- window capture disabled (pip install pywin32).")
+                return
+            if not hwnd or not win32gui.IsWindow(hwnd):
+                print("[pinch-control-ar] Browser window is no longer available.")
+                return
+            self.opened = True
+            print(f"[pinch-control-ar] Capturing browser window: {title}")
+
+    def get_next_frame(self):
+        if not self.opened:
+            return None
+        now = time.time()
+        if now - self._last_read_time < self.frame_interval:
+            return None
+        self._last_read_time = now
+        if self.mode == self.MODE_SCREEN:
+            return self._capture_screen()
+        return self._capture_window()
+
+    def _capture_screen(self):
+        try:
+            shot = self._sct.grab(self._monitor)
+            return np.array(shot)[:, :, :3]
+        except Exception:
+            return None
+
+    def _capture_window(self):
+        if not win32gui.IsWindow(self.hwnd):
+            self.opened = False
+            return None
+        if win32gui.IsIconic(self.hwnd):
+            return None
+        try:
+            left, top, right, bottom = win32gui.GetWindowRect(self.hwnd)
+            w, h = right - left, bottom - top
+            if w <= 0 or h <= 0:
+                return None
+
+            hwnd_dc = win32gui.GetWindowDC(self.hwnd)
+            mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+            save_dc = mfc_dc.CreateCompatibleDC()
+            save_bitmap = win32ui.CreateBitmap()
+            save_bitmap.CreateCompatibleBitmap(mfc_dc, w, h)
+            save_dc.SelectObject(save_bitmap)
+
+            rendered = ctypes.windll.user32.PrintWindow(self.hwnd, save_dc.GetSafeHdc(), 2)
+
+            bmp_info = save_bitmap.GetInfo()
+            bmp_bits = save_bitmap.GetBitmapBits(True)
+            img = np.frombuffer(bmp_bits, dtype=np.uint8).reshape(
+                (bmp_info['bmHeight'], bmp_info['bmWidth'], 4)
+            )
+            frame = np.ascontiguousarray(img[:, :, :3])
+
+            win32gui.DeleteObject(save_bitmap.GetHandle())
+            save_dc.DeleteDC()
+            mfc_dc.DeleteDC()
+            win32gui.ReleaseDC(self.hwnd, hwnd_dc)
+
+            if not rendered:
+                return None
+            if h:
+                self.aspect_ratio = w / h
+            return frame
+        except Exception:
+            return None
+
+    def stop(self):
+        if self._sct is not None:
+            try:
+                self._sct.close()
+            except Exception:
+                pass
+        self.opened = False
+
 class VirtualScreen:
 
-    def __init__(self, video_source, start_position, name=""):
+    def __init__(self, video_source, start_position, name="", on_close=None):
         self.name = name
         self.start_position = start_position
         self.base_scale = (DEFAULT_SCREEN_WIDTH, DEFAULT_SCREEN_WIDTH * 0.6)
+        self.on_close = on_close
 
-        if isinstance(video_source, VideoTexturePlayer):
+        if isinstance(video_source, (VideoTexturePlayer, LiveCapturePlayer)):
             self.video_player = video_source
         else:
             self.video_player = VideoTexturePlayer(video_source)
@@ -113,6 +285,15 @@ class VirtualScreen:
         self.normal_color = screen_color
         self.locked = False
 
+        self.close_button = Button(
+            parent=self.entity,
+            text='X',
+            color=color.red,
+            scale=(0.07, 0.07),
+            position=(0.44, 0.44, -0.01),
+        )
+        self.close_button.on_click = self._request_close
+
         self.grabbed_by = None
         self.grab_offset = (0, 0, 0)
         self.grab_depth = 0.0
@@ -125,6 +306,14 @@ class VirtualScreen:
         self.two_hand_base_scale = None
         self.two_hand_base_rotation_z = None
         self.two_hand_base_rotation_y = None
+
+    def _request_close(self):
+        if self.on_close is not None:
+            self.on_close(self)
+
+    def stop(self):
+        if hasattr(self.video_player, 'stop'):
+            self.video_player.stop()
 
     def update_video(self):
         if not self.video_player.opened:
@@ -193,7 +382,7 @@ class ARInterface:
         self.screens = []
         for i, source in enumerate(VIDEO_SOURCES):
             start_pos = self._grid_position(i)
-            screen = VirtualScreen(source, start_pos, name=f"screen_{i}")
+            screen = VirtualScreen(source, start_pos, name=f"screen_{i}", on_close=self._remove_screen)
             self.screens.append(screen)
 
         self._cursor_entities = [
@@ -205,37 +394,118 @@ class ARInterface:
         self._pending_lock = threading.Lock()
 
         Text(
-            text='YouTube link or file path:',
+            text='ADD VIDEO',
             parent=camera.ui,
-            position=(-0.35, 0.47),
-            scale=0.8,
+            position=(UI_PANEL_LEFT + 0.015, UI_LABEL1_Y),
+            scale=0.75,
+            color=UI_LABEL_COLOR,
+            background=True,
         )
+        input_width = UI_PANEL_RIGHT - UI_PANEL_LEFT - 2 * UI_ROW_GAP - UI_BROWSE_BUTTON_WIDTH - UI_ADD_BUTTON_WIDTH
         self.url_input = InputField(
             parent=camera.ui,
-            position=(-0.35, 0.42),
-            scale_x=0.62,
-            scale_y=0.05,
+            position=(UI_PANEL_LEFT + input_width / 2, UI_INPUT_ROW_Y),
+            scale_x=input_width,
+            scale_y=UI_ROW_HEIGHT,
             character_limit=300,
             submit_on=['enter'],
         )
         self.url_input.text_field.scale *= 0.55
         self.url_input.on_submit = self._on_add_video_submit
+
+        def _render_url_input():
+            if self.url_input.limit_content_to:
+                org_length = len(self.url_input.text_field.text)
+                self.url_input.text_field.text = ''.join(
+                    e for e in self.url_input.text_field.text if e in self.url_input.limit_content_to
+                )
+                self.url_input.text_field.cursor.x -= org_length - len(self.url_input.text_field.text)
+                self.url_input.text_field.cursor.x = max(0, self.url_input.text_field.cursor.x)
+
+            if self.url_input.hide_content:
+                replacement_char = '*' if self.url_input.hide_content is True else self.url_input.hide_content
+                self.url_input.text_field.text_entity.text = replacement_char * len(self.url_input.text_field.text)
+                return
+
+            full_text = self.url_input.text_field.text
+            display_text = full_text
+            if len(display_text) > UI_URL_DISPLAY_MAX_CHARS:
+                display_text = '…' + display_text[-(UI_URL_DISPLAY_MAX_CHARS - 1):]
+            self.url_input.text_field.text_entity.text = display_text
+
+        self.url_input.text_field.render = _render_url_input
+        self.url_input.text_field.render()
+
+        self.browse_button = Button(
+            text='Browse',
+            parent=camera.ui,
+            position=(UI_PANEL_LEFT + input_width + UI_ROW_GAP + UI_BROWSE_BUTTON_WIDTH / 2, UI_INPUT_ROW_Y),
+            scale=(UI_BROWSE_BUTTON_WIDTH, UI_ROW_HEIGHT),
+            color=color.gray,
+            highlight_scale=1.05,
+        )
+        self.browse_button.on_click = self._on_browse_video
+
         self.add_button = Button(
             text='Add',
             parent=camera.ui,
-            position=(0.15, 0.42),
-            scale=(0.08, 0.05),
-            color=color.azure,
+            position=(UI_PANEL_LEFT + input_width + UI_ROW_GAP + UI_BROWSE_BUTTON_WIDTH + UI_ROW_GAP + UI_ADD_BUTTON_WIDTH / 2, UI_INPUT_ROW_Y),
+            scale=(UI_ADD_BUTTON_WIDTH, UI_ROW_HEIGHT),
+            color=UI_ADD_COLOR,
+            highlight_scale=1.05,
         )
         self.add_button.on_click = self._on_add_video_submit
-        self.add_status_text = Text(
-            text=' ',
+
+        Text(
+            text='LIVE SOURCE SHARING',
             parent=camera.ui,
-            position=(-0.35, 0.37),
-            scale=0.7,
+            position=(UI_PANEL_LEFT + 0.015, UI_LABEL2_Y),
+            scale=0.75,
+            color=UI_LABEL_COLOR,
+            background=True,
         )
-        self.add_status_text.wordwrap = 55
-        self.add_status_text.text = ''
+
+        self.share_screen_button = Button(
+            text='🖥  Share Screen',
+            parent=camera.ui,
+            position=(UI_PANEL_LEFT + UI_SHARE_BUTTON_WIDTH / 2, UI_SHARE_ROW_Y),
+            scale=(UI_SHARE_BUTTON_WIDTH, UI_ROW_HEIGHT),
+            color=UI_SCREEN_SHARE_COLOR,
+            highlight_scale=1.05,
+        )
+        self.share_screen_button.on_click = self._on_share_screen
+
+        self.share_browser_button = Button(
+            text='Share Browser',
+            parent=camera.ui,
+            position=(UI_PANEL_LEFT + UI_SHARE_BUTTON_WIDTH + UI_ROW_GAP + UI_SHARE_BUTTON_WIDTH / 2, UI_SHARE_ROW_Y),
+            scale=(UI_SHARE_BUTTON_WIDTH, UI_ROW_HEIGHT),
+            color=UI_BROWSER_SHARE_COLOR,
+            highlight_scale=1.05,
+        )
+        self.share_browser_button.on_click = self._on_share_browser
+
+    def _set_status(self, text, level='info'):
+        print(f"[pinch-control-ar] {text}")
+
+    def _on_browse_video(self):
+        if not TKINTER_AVAILABLE:
+            self._set_status('File browser not available (tkinter missing).', 'warning')
+            return
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes('-topmost', True)
+        path = filedialog.askopenfilename(
+            title='Select a video file',
+            filetypes=[
+                ('Video files', '*.mp4 *.mkv *.avi *.mov *.webm *.m4v *.wmv'),
+                ('All files', '*.*'),
+            ],
+        )
+        root.destroy()
+        if path:
+            self.url_input.text_field.text = path
+            self.url_input.text_field.render()
 
     def _on_add_video_submit(self):
         source = self.url_input.text_field.text.strip()
@@ -243,13 +513,33 @@ class ARInterface:
             return
         self.url_input.text_field.text = ''
         self.url_input.text_field.render()
-        self.add_status_text.text = f'Loading: {source}'
+        self._set_status(f'Loading: {_display_label(source)}', 'info')
         threading.Thread(target=self._load_video_worker, args=(source,), daemon=True).start()
 
     def _load_video_worker(self, source):
         player = VideoTexturePlayer(source)
         with self._pending_lock:
             self._pending_screens.append((source, player))
+
+    def _on_share_screen(self):
+        player = LiveCapturePlayer(mode=LiveCapturePlayer.MODE_SCREEN, monitor_index=1)
+        with self._pending_lock:
+            self._pending_screens.append((player.title or 'Screen share', player))
+
+    def _on_share_browser(self):
+        if not PYWIN32_AVAILABLE:
+            self._set_status("'pywin32' not installed -- run: pip install pywin32", 'warning')
+            return
+        windows = _find_browser_windows()
+        if not windows:
+            self._set_status('No supported browser window found (Chrome/Edge/Opera/OperaGX).', 'warning')
+            return
+        foreground = win32gui.GetForegroundWindow()
+        chosen = next((w for w in windows if w[0] == foreground), windows[0])
+        hwnd, title = chosen
+        player = LiveCapturePlayer(mode=LiveCapturePlayer.MODE_WINDOW, hwnd=hwnd, title=title)
+        with self._pending_lock:
+            self._pending_screens.append((title, player))
 
     def _grid_position(self, index):
         half_view_w = SCREEN_START_DEPTH * math.tan(math.radians(camera.fov) / 2.0)
@@ -265,6 +555,13 @@ class ARInterface:
             + camera.up * offset_y
         )
 
+    def _remove_screen(self, screen):
+        screen.stop()
+        destroy(screen.entity)
+        if screen in self.screens:
+            self.screens.remove(screen)
+        print(f"[pinch-control-ar] Closed {screen.name}.")
+
     def _drain_pending_screens(self):
         with self._pending_lock:
             ready = self._pending_screens
@@ -272,18 +569,18 @@ class ARInterface:
         for source, player in ready:
             index = len(self.screens)
             start_pos = self._grid_position(index)
-            screen = VirtualScreen(player, start_pos, name=f"screen_{index}")
+            screen = VirtualScreen(player, start_pos, name=f"screen_{index}", on_close=self._remove_screen)
             self.screens.append(screen)
             status = 'added' if player.opened else 'added (video could not be opened, using flat color)'
-            self.add_status_text.text = f'{source} {status}'
-            print(f"[ar_interface] Added new screen for: {source}")
+            self._set_status(f'{_display_label(source)} {status}', 'success' if player.opened else 'warning')
+            print(f"[pinch-control-ar] Added new screen for: {source}")
 
             half_view_w = SCREEN_START_DEPTH * math.tan(math.radians(camera.fov) / 2.0)
             half_view_h = half_view_w / window.aspect_ratio
             offset_y = (start_pos - camera.world_position).dot(camera.up)
             half_screen_h = screen.entity.scale_y / 2.0
             if abs(offset_y) + half_screen_h > half_view_h:
-                print(f"[ar_interface] WARNING: {screen.name} may be outside the camera's "
+                print(f"[pinch-control-ar] WARNING: {screen.name} may be outside the camera's "
                       f"vertical view (too many rows).")
 
     def _ensure_bg_texture(self, frame_shape):
@@ -429,7 +726,7 @@ class ARInterface:
             if label is None:
                 continue
             if label not in hands:
-                print(f"[ar_interface] Grabbing hand ({label}) lost entirely on {screen.name} -- releasing.")
+                print(f"[pinch-control-ar] Grabbing hand ({label}) lost entirely on {screen.name} -- releasing.")
                 screen.grabbed_by = None
                 continue
 
@@ -442,7 +739,7 @@ class ARInterface:
                 new_pos = current + (target - current) * DRAG_LERP
                 screen.entity.world_position = new_pos
             if is_new_frame and state.pinch_just_ended:
-                print(f"[ar_interface] Released {screen.name}.")
+                print(f"[pinch-control-ar] Released {screen.name}.")
                 screen.grabbed_by = None
 
     def _handle_fresh_pinch(self, label, state, world_points, hand_points):
@@ -459,7 +756,7 @@ class ARInterface:
 
         if active_screen is not None and (screen_at_point is None or screen_at_point is active_screen):
             self._start_two_hand(active_screen, hand_points[other_label], hand_points[label], other_label, label)
-            print(f"[ar_interface] Upgraded to two-hand on {active_screen.name} ({other_label} + {label}).")
+            print(f"[pinch-control-ar] Upgraded to two-hand on {active_screen.name} ({other_label} + {label}).")
             return
 
         if screen_at_point is None:
@@ -471,7 +768,7 @@ class ARInterface:
         screen_at_point.grab_depth = (screen_at_point.entity.world_position - camera.world_position).dot(camera.forward)
         world_pinch_locked = self._unproject(u, v, screen_at_point.grab_depth)
         screen_at_point.grab_offset = screen_at_point.entity.world_position - world_pinch_locked
-        print(f"[ar_interface] Grabbed {screen_at_point.name} with {label} hand (inside bounds).")
+        print(f"[pinch-control-ar] Grabbed {screen_at_point.name} with {label} hand (inside bounds).")
 
     def update(self):
         self._drain_pending_screens()
@@ -520,7 +817,7 @@ class ARInterface:
             label = active_labels[i]
             pos = world_points[label]
             cursor.position = pos
-            cursor.visible = True
+            cursor.visible = False
 
             if self._locked:
                 cursor.color = color.gray
@@ -549,18 +846,20 @@ class ARInterface:
         self._locked = not self._locked
         for screen in self.screens:
             screen.toggle_lock(self._locked)
-        print(f"[ar_interface] All screens {'LOCKED' if self._locked else 'unlocked'}.")
+        print(f"[pinch-control-ar] All screens {'LOCKED' if self._locked else 'unlocked'}.")
 
     def reset_screens(self):
         for screen in self.screens:
             screen.reset()
-        print("[ar_interface] All screens reset to default position/scale/rotation.")
+        print("[pinch-control-ar] All screens reset to default position/scale/rotation.")
 
     def run(self):
         self.app.run()
 
     def shutdown(self):
         self.tracker.stop()
+        for screen in self.screens:
+            screen.stop()
 
 if __name__ == '__main__':
     iface = ARInterface()
@@ -576,7 +875,7 @@ if __name__ == '__main__':
         elif key == 'l':
             iface.toggle_lock()
 
-    print("[ar_interface] Press R to reset all screens, L to lock/unlock all of them.")
+    print("[pinch-control-ar] Press R to reset all screens, L to lock/unlock all of them.")
 
     try:
         iface.run()
